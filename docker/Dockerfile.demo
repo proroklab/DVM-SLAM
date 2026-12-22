@@ -1,0 +1,62 @@
+# DVM-SLAM: headless demo of the EuRoC experiment of the paper (Table II, Figs. 5-6).
+# Three agents (one ros_mono process each) run EuRoC MH_01, MH_02 and MH_03 at the same time,
+# find each other, merge their maps and localise in the frame of agent 1.
+#
+# Build (from the repository root):
+#   docker build -f docker/Dockerfile.demo -t dvm-slam:demo .
+#
+# Data: the ROS 1 bags MH_01_easy.bag, MH_02_easy.bag and MH_03_medium.bag of the EuRoC MAV
+# dataset, all in one folder <data> (6.8 GB):
+#   python3 docker/demo/fetch_euroc.py <data>
+#
+# (needs the Python package requests)
+#
+# Run one trial (about 16 minutes, no GPU, no display):
+#   docker run --rm --shm-size=1g -v <data>:/data:ro dvm-slam:demo
+# The five trials of the paper, keeping the recordings and logs in <out> (writable by uid 1000):
+#   docker run --rm --shm-size=1g -e TRIALS=5 -e OUT_DIR=/out \
+#     -v <data>:/data:ro -v <out>:/out dvm-slam:demo
+# Other settings: RATE (playback speed, default 0.2, the value in the authors' notebook).
+FROM ros:humble
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git cmake build-essential python3-pip \
+      libepoxy-dev libgl1-mesa-dev libegl1-mesa-dev libglew-dev libeigen3-dev \
+      libboost-all-dev libssl-dev libopencv-dev \
+      ros-humble-cv-bridge ros-humble-image-transport ros-humble-interactive-markers \
+      ros-humble-visualization-msgs ros-humble-nav-msgs ros-humble-tf2-ros \
+      ros-humble-rosbag2 ros-humble-rosbag2-storage-default-plugins \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pangolin, pinned (the upstream Dockerfile takes the tip of the default branch)
+RUN git clone --depth 1 -b v0.9.1 https://github.com/stevenlovegrove/Pangolin.git /opt/Pangolin \
+    && cmake -S /opt/Pangolin -B /opt/Pangolin/build -DCMAKE_BUILD_TYPE=Release \
+         -DBUILD_TOOLS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTS=OFF -DBUILD_PANGOLIN_PYTHON=OFF \
+    && cmake --build /opt/Pangolin/build -j3 \
+    && cmake --install /opt/Pangolin/build && ldconfig
+
+# The authors' fork of evo (Sim(3) frames, joint alignment of several agents), used by
+# src/evaluation/evaluation.ipynb, at its last commit
+RUN pip3 install --no-cache-dir "numpy==1.26.4" "scipy==1.13.0" "rosbags==0.9.22" \
+      "networkx==3.3" "matplotlib==3.8.4" "pandas==2.1.1" \
+      "evo @ git+https://github.com/jyjblrd/multi-agent-evo@71022c25de1751438fe09e3db0a9d74234e5a7ac"
+
+WORKDIR /opt/dvm_slam
+COPY src/interfaces src/interfaces
+COPY src/slam_system src/slam_system
+# orb_slam3/ is compiled with -march=native, the ROS wrapper without it. On x86 CPUs with AVX the
+# two then disagree on Eigen's alignment and on aligned new/delete, and an agent aborts with
+# "double free or corruption" at the first map exchange. Build everything without the flag.
+RUN sed -i 's/ -march=native//' src/slam_system/orb_slam3/CMakeLists.txt \
+    && ! grep -n 'march=native' src/slam_system/orb_slam3/CMakeLists.txt
+RUN source /opt/ros/humble/setup.bash \
+    && MAKEFLAGS=-j3 colcon build --parallel-workers 1 --packages-select interfaces slam_system \
+         --cmake-args -DBUILD_TESTING=OFF \
+    && tar -xzf src/slam_system/orb_slam3/Vocabulary/ORBvoc.txt.tar.gz \
+         -C src/slam_system/orb_slam3/Vocabulary
+
+COPY docker/demo docker/demo
+RUN useradd --create-home --uid 1000 demo
+USER demo
+CMD ["bash", "docker/demo/run_demo.bash"]
